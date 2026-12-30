@@ -44,6 +44,8 @@ struct FakeController
   std::atomic<int> slow_responses{ 0 };  ///< Answer this many requests too late for the client.
 
   std::atomic<int> lost_requests{ 0 };   ///< Never act on or answer this many requests.
+  std::atomic<int> failed_logouts{ 0 };  ///< Answer 503 to this many logouts, without acting on them.
+  std::atomic<int> refused_sign_ins{ 0 };  ///< Open a session but still answer 401, as while booting.
   bool refuse_unknown_session{ false };  ///< Refuse a dead session cookie even with credentials.
 
   void handle(HTTPServerRequest& request, HTTPServerResponse& response)
@@ -69,6 +71,12 @@ struct FakeController
     bool const is_live = sessions.count(session) > 0;
     bool const is_logout = request.getURI() == "/logout";
 
+    if (is_logout && failed_logouts > 0)
+    {
+      --failed_logouts;
+      return reply(response, HTTPResponse::HTTP_SERVICE_UNAVAILABLE);
+    }
+
     if (is_logout && is_live)
     {
       sessions.erase(session);
@@ -86,9 +94,14 @@ struct FakeController
       session = std::to_string(++opened);
       sessions.insert(session);
       response.add("Set-Cookie", "-http-session-=" + session + "; path=/; secure; httponly; SameSite=None");
+      if (refused_sign_ins > 0)
+      {
+        --refused_sign_ins;
+        return reply(response, HTTPResponse::HTTP_UNAUTHORIZED);
+      }
     }
 
-    // As logged on endless-nightmare: "/logout, 401 Unauthorized, User is not loggedin".
+    // As logged by a real controller: "/logout, 401 Unauthorized, User is not loggedin".
     reply(response, is_logout ? HTTPResponse::HTTP_UNAUTHORIZED : HTTPResponse::HTTP_OK);
   }
 
@@ -189,6 +202,41 @@ TEST_F(RWSSessionTest, logoutIsRetriedOnce)
 
   client.logout("/logout");
   EXPECT_EQ(controller.openSessions(), 0u);
+}
+
+TEST_F(RWSSessionTest, logoutIsRetriedOnceAfterAServerError)
+{
+  client.httpGet("/rw/system");
+  controller.failed_logouts = 1;
+
+  client.logout("/logout");
+  EXPECT_EQ(controller.openSessions(), 0u);
+}
+
+TEST_F(RWSSessionTest, aFailedLogoutCanBeRepeated)
+{
+  client.httpGet("/rw/system");
+  controller.failed_logouts = 2;
+
+  EXPECT_THROW(client.logout("/logout"), abb::rws::ProtocolError);
+  EXPECT_EQ(controller.openSessions(), 1u);
+
+  client.logout("/logout");
+  EXPECT_EQ(controller.openSessions(), 0u);
+}
+
+TEST_F(RWSSessionTest, aNewSessionIsNotForgottenWhileTheControllerBoots)
+{
+  client.httpGet("/rw/system");
+  controller.slow_responses = 1;
+  EXPECT_THROW(client.httpGet("/rw/system"), abb::rws::CommunicationError);
+  waitForSlowResponse();
+  controller.expireSessions();
+  controller.refused_sign_ins = 1;
+
+  client.httpGet("/rw/system");
+  EXPECT_EQ(client.httpGet("/rw/system").httpStatus(), HTTPResponse::HTTP_OK);
+  EXPECT_EQ(controller.openSessions(), 1u);
 }
 
 TEST_F(RWSSessionTest, aTimeoutKeepsTheSession)

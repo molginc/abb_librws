@@ -125,6 +125,7 @@ public:
    * \param uri for the server's logout resource.
    *
    * \throw \a CommunicationError if the server cannot be reached.
+   * \throw \a ProtocolError if the server does not close the session.
    */
   void logout(const std::string& uri);
 

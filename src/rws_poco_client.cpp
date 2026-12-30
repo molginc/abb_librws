@@ -297,9 +297,18 @@ void POCOClient::logout(const std::string& uri)
     {
       // Never authenticate() here: a 401 means that the session is already gone.
       sendAndReceive(request, response, "", response_content);
-      break;
+      if (response.getStatus() < HTTPResponse::HTTP_BAD_REQUEST ||
+          response.getStatus() == HTTPResponse::HTTP_UNAUTHORIZED)
+      {
+        break;
+      }
+      // The session is still open: keep its cookie, so that a later logout can close it.
+      BOOST_THROW_EXCEPTION(ProtocolError{ "logout() failed" } << HttpStatusErrorInfo{ response.getStatus() }
+                                                               << HttpReasonErrorInfo{ response.getReason() }
+                                                               << HttpMethodErrorInfo{ request.getMethod() }
+                                                               << UriErrorInfo{ uri });
     }
-    catch (CommunicationError const&)
+    catch (RWSError const&)
     {
       http_client_session_.reset();
       if (attempts_left == 1)
@@ -332,6 +341,8 @@ POCOResult POCOClient::makeHTTPRequest(const std::string& method, const std::str
   {
     request.setContentType("application/x-www-form-urlencoded");
   }
+
+  std::string const session_before = cookies_.get(SESSION_COOKIE, "");
 
   // Attempt the communication.
   try
@@ -389,6 +400,13 @@ POCOResult POCOClient::makeHTTPRequest(const std::string& method, const std::str
     {
       request.erase(HTTPRequest::COOKIE);
       authenticate(request, response, content, response_content);
+
+      // A session the controller has just given out is not the one in doubt: forgetting it would
+      // leave it open.
+      if (cookies_.get(SESSION_COOKIE, "") != session_before)
+      {
+        session_in_doubt_ = false;
+      }
 
       // The session kept through a communication error is refused even with credentials, so the
       // controller no longer knows it (e.g. it was restarted). Start over once: doing so on
