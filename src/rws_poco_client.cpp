@@ -271,6 +271,56 @@ POCOResult POCOClient::httpDelete(const std::string& uri)
   return makeHTTPRequest(HTTPRequest::HTTP_DELETE, uri);
 }
 
+bool POCOClient::hasSession() const
+{
+  return cookies_.has(SESSION_COOKIE);
+}
+
+void POCOClient::logout(const std::string& uri)
+{
+  // Without a session there is nothing to close. Asking anyway is refused, and answering that
+  // refusal with credentials opens a new session on the controller that nobody closes.
+  if (!hasSession())
+  {
+    return;
+  }
+
+  for (int attempts_left = LOGOUT_ATTEMPTS; attempts_left > 0; --attempts_left)
+  {
+    HTTPRequest request(HTTPRequest::HTTP_GET, uri, HTTPRequest::HTTP_1_1);
+    request.add("accept", "application/xhtml+xml;v=2.0");
+    request.setContentLength(0);
+    HTTPResponse response;
+    std::string response_content;
+
+    try
+    {
+      // Never authenticate() here: a 401 means that the session is already gone.
+      sendAndReceive(request, response, "", response_content);
+      if (response.getStatus() < HTTPResponse::HTTP_BAD_REQUEST ||
+          response.getStatus() == HTTPResponse::HTTP_UNAUTHORIZED)
+      {
+        break;
+      }
+      // The session is still open: keep its cookie, so that a later logout can close it.
+      BOOST_THROW_EXCEPTION(ProtocolError{ "logout() failed" } << HttpStatusErrorInfo{ response.getStatus() }
+                                                               << HttpReasonErrorInfo{ response.getReason() }
+                                                               << HttpMethodErrorInfo{ request.getMethod() }
+                                                               << UriErrorInfo{ uri });
+    }
+    catch (RWSError const&)
+    {
+      http_client_session_.reset();
+      if (attempts_left == 1)
+      {
+        throw;
+      }
+    }
+  }
+
+  cookies_.clear();
+}
+
 POCOResult POCOClient::makeHTTPRequest(const std::string& method, const std::string& uri, const std::string& content,
                      const std::string& content_type)
 {
@@ -291,6 +341,8 @@ POCOResult POCOClient::makeHTTPRequest(const std::string& method, const std::str
   {
     request.setContentType("application/x-www-form-urlencoded");
   }
+
+  std::string const session_before = cookies_.get(SESSION_COOKIE, "");
 
   // Attempt the communication.
   try
@@ -348,14 +400,40 @@ POCOResult POCOClient::makeHTTPRequest(const std::string& method, const std::str
     {
       request.erase(HTTPRequest::COOKIE);
       authenticate(request, response, content, response_content);
+
+      // A session the controller has just given out is not the one in doubt: forgetting it would
+      // leave it open.
+      if (cookies_.get(SESSION_COOKIE, "") != session_before)
+      {
+        session_in_doubt_ = false;
+      }
+
+      // The session kept through a communication error is refused even with credentials, so the
+      // controller no longer knows it (e.g. it was restarted). Start over once: doing so on
+      // every 401 would open a session per attempt while a controller boots (RMF-315).
+      if (response.getStatus() == HTTPResponse::HTTP_UNAUTHORIZED && session_in_doubt_)
+      {
+        session_in_doubt_ = false;
+        cookies_.clear();
+        request.erase(HTTPRequest::COOKIE);
+        authenticate(request, response, content, response_content);
+      }
+    }
+
+    if (response.getStatus() != HTTPResponse::HTTP_UNAUTHORIZED &&
+        response.getStatus() < HTTPResponse::HTTP_INTERNAL_SERVER_ERROR)
+    {
+      session_in_doubt_ = false;
     }
 
     return POCOResult{ response.getStatus(), response.getReason(), response, response_content };
   }
   catch (CommunicationError const&)
   {
-    // If an error occurred, clear the cookies and reset the session.
-    cookies_.clear();
+    // Reset the connection but keep the cookies: the session is usually still open on the
+    // controller, and forgetting it would leave it there and open another one. With the
+    // default 400 ms timeout, a busy controller could lose one of its 70 sessions per timeout.
+    session_in_doubt_ = hasSession();
     http_client_session_.reset();
 
     throw;

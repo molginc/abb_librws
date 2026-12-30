@@ -246,8 +246,7 @@ void RWSClient::deleteFile(const FileResource& resource)
 
 void RWSClient::logout()
 {
-  std::string uri = Resources::LOGOUT;
-  httpGet(uri);
+  http_client_.logout(Resources::LOGOUT);
 }
 
 void RWSClient::registerLocalUser(const std::string& username, const std::string& application,
