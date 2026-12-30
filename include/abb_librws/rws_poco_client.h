@@ -112,6 +112,22 @@ public:
    */
   POCOResult httpDelete(const std::string& uri);
 
+  /**
+   * \brief Whether the server has given this client a session that is not closed yet.
+   */
+  bool hasSession() const;
+
+  /**
+   * \brief A method for closing the session on the server.
+   *
+   * Sends nothing if there is no session, and never signs in again.
+   *
+   * \param uri for the server's logout resource.
+   *
+   * \throw \a CommunicationError if the server cannot be reached.
+   */
+  void logout(const std::string& uri);
+
   void setTimeout(const Poco::Int64 timeout)
   {
     http_client_session_.setTimeout(Poco::Timespan(timeout));
@@ -315,6 +331,21 @@ private:
    * \brief A container for cookies received from a server.
    */
   Poco::Net::NameValueCollection cookies_;
+
+  /**
+   * \brief Whether a communication error happened since the server last accepted the session.
+   */
+  bool session_in_doubt_{ false };
+
+  /**
+   * \brief Name of the cookie that identifies a RWS session.
+   */
+  static constexpr char SESSION_COOKIE[]{ "-http-session-" };
+
+  /**
+   * \brief Number of times to try to close the session.
+   */
+  static constexpr int LOGOUT_ATTEMPTS{ 2 };
 
   /**
    * \brief Static constant for the log's size.
